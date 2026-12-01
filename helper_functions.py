@@ -400,3 +400,86 @@ def constrained_purity_analysis_ddFc_with_release_acct(C_in, C_lig, Q_aq, n_stag
            'C_stages':C_mat,'q_in':q_in,'q_out':q_out,'residual_norm':nrm,'removed_by_release_and_purge':removed,
            'overall_mat_bal':mat_bal,'Q_grid':Q_grid,'purity_grid':purities}
   return C_out, q_out, max_recov, Q_org_det, max_sales_Rh, details
+
+
+
+# ---------------------------------------------------------------------------
+# Purge fraction as an unknown (release efficiency fixed)
+# ---------------------------------------------------------------------------
+# Unknowns: C at every stage, recycled q_in, Q_org, purge_fraction
+# Equations: stage balances, recycle closure q_in=(1-purge)(1-release)q_out, Rh purity spec, Rh recovery spec
+# Purity alone is one equation for two unknowns (Q_org, purge), so a Rh recovery target closes the system.
+def purge_and_Qorg_resid(x: ndarray, C_lig: float, Q_aq: float, n_stages: int, C_in: ndarray, q_max: ndarray, K_eq: ndarray,
+                         release_efficiency: float, desired_purity_Rh: float, desired_recovery_Rh: float):
+  n_comps=len(C_in)
+  Q_org=x[-2]
+  purge_fraction=x[-1]
+  rf=recycle_q_in_factor(release_efficiency, purge_fraction)
+  resid_loop=countercurrent_with_recycle_resid(x[:-2], C_lig, Q_aq, Q_org, n_stages, C_in, q_max, K_eq, rf)
+  C_exit=x[(n_stages-1)*n_comps:n_stages*n_comps]
+  resid_purity=(C_exit[-1]-desired_purity_Rh/100*np.sum(C_exit))/C_in[-1]
+  resid_recovery=C_exit[-1]/C_in[-1]-desired_recovery_Rh/100
+  return np.concatenate([resid_loop,[resid_purity,resid_recovery]])
+
+def solve_purge_and_Qorg_for_Rh_spec(C_in, C_lig, Q_aq, n_stages, q_max_arr, K_Eq_arr, release_efficiency,
+                                     desired_purity_Rh, desired_recovery_Rh, Q_org_ig=0.4, purge_ig=0.9, x_guess=None, tol=1e-10):
+  """Solves for Q_org, purge_fraction, the recycled q_in and all stage concentrations such that the aqueous exit has
+  desired_purity_Rh (%) Rh purity AND desired_recovery_Rh (%) Rh recovery, with release_efficiency fixed.
+  x_guess (a previous solution's full x vector) can be passed for continuation.
+  Returns a dict; 'converged' is False if no purge in [0,1] meets both specs (e.g. recovery above the no-recycle limit)."""
+  n_comps=len(C_in)
+  def guesses():
+    # built lazily so a good warm start (x_guess) skips the extra loop solves
+    if x_guess is not None and len(x_guess)==n_stages*n_comps+n_comps+2:
+      yield x_guess
+    for Q0,p0 in [(Q_org_ig,purge_ig),(0.3,0.95),(0.6,0.8),(1.0,0.6)]:
+      _,_,_,x_loop=solve_countercurrent_with_recycle(Q0,C_lig,Q_aq,n_stages,C_in,q_max_arr,K_Eq_arr,release_efficiency,p0)
+      yield np.concatenate([x_loop,[Q0,p0]])
+  n_unk=n_stages*n_comps+n_comps+2
+  lb=np.zeros(n_unk)
+  ub=np.full(n_unk,np.inf)
+  ub[-1]=1.0
+  best=None
+  for g in guesses():
+    sol=least_squares(purge_and_Qorg_resid, g, args=(C_lig,Q_aq,n_stages,C_in,q_max_arr,K_Eq_arr,release_efficiency,desired_purity_Rh,desired_recovery_Rh),
+                      bounds=(lb,ub), ftol=1e-14, xtol=1e-14, gtol=1e-14, x_scale='jac', method='trf')
+    nrm=np.linalg.norm(sol.fun)
+    if best is None or nrm<best[1]:
+      best=(sol.x,nrm)
+    if nrm<tol:
+      break
+  x,nrm=best
+  C_mat=x[:n_stages*n_comps].reshape(n_stages,n_comps)
+  q_in=x[n_stages*n_comps:n_stages*n_comps+n_comps]
+  Q_org=x[-2]
+  purge_fraction=x[-1]
+  q_out=q_func_langmuir_relation(q_max_arr,K_Eq_arr,C_mat[0,:])
+  rf=recycle_q_in_factor(release_efficiency,purge_fraction)
+  removed=Q_org*C_lig*(1-rf)*q_out
+  return {'converged':nrm<1e-8,'residual_norm':nrm,'Q_org':Q_org,'purge_fraction':purge_fraction,'q_in':q_in,'q_out':q_out,
+          'C_stages':C_mat,'C_out':C_mat[-1,:],'purity':compute_Rh_purity_aq(C_mat),'recovery':C_mat[-1,-1]/C_in[-1]*100,
+          'recycle_factor':rf,'overall_mat_bal':Q_aq*C_in-Q_aq*C_mat[-1,:]-removed,'x':x}
+
+def plot_stage_profiles_recycle(C_mat, q_in, C_in, q_max_arr, K_Eq_arr, PGM_labels, ligand, title, fname):
+  n_stages=C_mat.shape[0]
+  stages=np.arange(1,n_stages+1)
+  q_mat=np.array([q_func_langmuir_relation(q_max_arr,K_Eq_arr,C_mat[i,:]) for i in range(n_stages)])
+  frac_cov=q_mat/q_max_arr
+  empty=1-np.sum(frac_cov,axis=1)
+  fig,axs=plt.subplots(1,3,figsize=(17,4.8))
+  for j,lab in enumerate(PGM_labels):
+    axs[0].plot(np.arange(0,n_stages+1),np.vstack((C_in,C_mat))[:,j],'--v',label=lab)
+    axs[1].plot(stages,q_mat[:,j],'--v',label=lab)
+    axs[2].plot(stages,frac_cov[:,j],'--v',label=lab)
+  axs[2].plot(stages,empty,'--v',color='k',label='Empty Sites')
+  axs[0].set_title('Aqueous Concentration (stage 0 = feed)'); axs[0].set_ylabel('Conc [M]')
+  axs[1].set_title('Ligand Uptake Leaving Each Stage'); axs[1].set_ylabel('Uptake [mol PGM/mol '+ligand+']')
+  axs[2].set_title('Fractional Coverage'); axs[2].set_ylabel('Fractional Coverage')
+  for ax in axs:
+    ax.set_xlabel('Stage Number (aqueous enters stage 1, organic enters stage '+str(n_stages)+')')
+    ax.legend(); ax.grid(alpha=0.3)
+  qin_txt=', '.join(f'{lab}={v:.3g}' for lab,v in zip(PGM_labels,q_in))
+  fig.suptitle(title+f'\nsolved recycled q_in [mol PGM/mol {ligand}]: {qin_txt}',fontsize=10)
+  fig.tight_layout()
+  fig.savefig(fname,dpi=150)
+  plt.close(fig)
